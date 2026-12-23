@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "gupt-ai"
 version = "0.2.0"
 description = "Platform-independent AI orchestration and agent routing for Gupt"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1.0",
   "starlette>=0.40,<1.0",
