@@ -254,3 +254,31 @@ Recommended next steps:
 4. Add provider-level timeouts, retries, rate limits and operational metrics.
 5. Add cross-repository contract tests driven by Common fixtures.
 6. Keep all desktop-specific capture, permission and rendering code in the platform repositories.
+
+
+## 9. Development update — 23 December 2026
+
+This section records the AI repository changes committed to `mahi_dev_gupt` during the current integration work.
+
+### Standardized Python runtime
+
+Commit: `cefa410` — `chore: standardize AI runtime on Python 3.12`
+
+- Updated `.github/workflows/ci.yml` to install Python 3.12 for the automated test job (previously Python 3.11). The job name now explicitly identifies Python 3.12.
+- Updated `.github/workflows/release.yml` to use Python 3.12 when building the Python wheel, keeping CI and release packaging on the same interpreter version.
+- Updated `pyproject.toml` so the package declares `requires-python = ">=3.12"`. Python 3.11 is no longer within the declared supported range.
+- Added `.venv*/` to `.gitignore` so local virtual-environment directories are not accidentally committed.
+
+### Impact on desktop integration
+
+- This is an AI service runtime and packaging change. It does not change the FastAPI endpoint paths, request/response schemas, LangGraph workflow, agent routing, or Common remote-desktop wire protocol.
+- Any environment that installs this package must use Python 3.12 or a newer compatible Python version. Update local development, CI, container and future sidecar packaging environments accordingly.
+- The Windows backend process manager and desktop launch configuration must be checked against the exact AI package/runtime being shipped. The Python version update does not automatically configure or package the AI service inside the Windows application.
+- The AI service remains independently deployable. A full Windows-to-AI and Mac-to-AI application integration has not yet been demonstrated by this runtime change.
+
+### Validation and remaining work
+
+- The CI workflow is configured to run the tests on Python 3.12; confirm the corresponding GitHub Actions run before treating the runtime migration as verified.
+- Recreate local virtual environments using Python 3.12 rather than reusing an environment created with an older interpreter.
+- Keep provider credentials outside source control and configure the service token when exposing the API beyond local development.
+- Validate the AI HTTP and audio v1 contracts with both desktop clients before enabling microphone-to-AI functionality in a release.
