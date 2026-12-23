@@ -282,3 +282,11 @@ Commit: `cefa410` — `chore: standardize AI runtime on Python 3.12`
 - Recreate local virtual environments using Python 3.12 rather than reusing an environment created with an older interpreter.
 - Keep provider credentials outside source control and configure the service token when exposing the API beyond local development.
 - Validate the AI HTTP and audio v1 contracts with both desktop clients before enabling microphone-to-AI functionality in a release.
+
+## 10. Architecture review and expanded test coverage
+
+The AI service has the clearest internal separation in the GUPT repositories: API, service, graph, agents, intent extraction, LLM, speech and memory are separate packages. Keep prompts and provider details behind those interfaces. The next maintainability improvement is to make API dependency construction explicit and keep audio/WebSocket transport validation thin. The process-local memory default and optional token authentication are development-oriented limitations, not distributed production guarantees.
+
+The test suite now covers HTTP session lifecycle, request validation, HTTP/WebSocket authentication, malformed and empty audio submissions, transcription failure redaction, transcript limits, memory copy isolation, LRU eviction, TTL expiry, SQLite persistence/capacity and context budget validation. Run it with Python 3.12 using `python -m pytest -q`.
+
+See [Architecture quality review and test strategy](https://github.com/WhiteboxHub/project-gupt-common/blob/mahi_dev_gupt/docs/architecture-quality-review.md) for the cross-repository assessment and remaining provider, concurrency, security and load-test gaps.
