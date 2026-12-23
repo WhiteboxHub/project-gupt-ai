@@ -1,0 +1,147 @@
+"""HTTP and WebSocket entry points. Existing Common v1 audio envelope is preserved."""
+import hmac
+import json
+import os
+import re
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+from gupt_ai.models import InputEvent, SessionProfile, Source
+from gupt_ai.service import service_from_env
+from gupt_ai.speech.base import SpeechToTextNotConfigured, SpeechToTextProvider
+from gupt_ai.speech.provider import speech_provider_from_env
+
+service = service_from_env()
+speech_provider: SpeechToTextProvider = speech_provider_from_env()
+app = FastAPI(title="Gupt AI", version="0.2.0")
+MAX_AUDIO_BYTES = 8 * 1024 * 1024
+MAX_AUDIO_CHUNKS = 4096
+SESSION_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+SERVICE_TOKEN = os.getenv("GUPT_SERVICE_TOKEN", "")
+
+
+def authorized(header: str | None) -> bool:
+    if not SERVICE_TOKEN:
+        return True
+    return hmac.compare_digest((header or "").encode(), ("Bearer " + SERVICE_TOKEN).encode())
+
+
+@app.middleware("http")
+async def guard_requests(request: Request, call_next):
+    if not authorized(request.headers.get("authorization")):
+        return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
+    return await call_next(request)
+
+
+class OrchestrationRequest(InputEvent):
+    session_id: str | None = Field(default=None, pattern=SESSION_PATTERN)
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "gupt-ai", "registered_agents": ["answer", "conversation", "summary"]}
+
+
+@app.post("/sessions", status_code=201)
+def create_session(profile: SessionProfile):
+    return {"session_id": service.create_session(profile)}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: str):
+    service.delete_session(session_id)
+    return {"status": "deleted"}
+
+
+@app.post("/orchestrate")
+def orchestrate(request: OrchestrationRequest):
+    event = InputEvent(text=request.text, source=request.source, final=request.final)
+    session_id, result = service.dispatch(event, request.session_id)
+    return {"transcript": event.text, "session_id": session_id, **result.model_dump(mode="json")}
+
+
+@app.websocket("/audio/ws")
+async def audio_websocket(websocket: WebSocket):
+    if not authorized(websocket.headers.get("authorization")):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    chunks: list[bytes] = []
+    total = 0
+
+    async def send_error(code: str, message: str, session_id: str = "unknown"):
+        await websocket.send_json({"type": "audio.result", "protocol_version": 1,
+                                   "session_id": session_id, "status": "error", "code": code, "message": message})
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                return
+            if message.get("bytes") is not None:
+                chunk = message["bytes"]
+                total += len(chunk)
+                if total > MAX_AUDIO_BYTES or len(chunks) >= MAX_AUDIO_CHUNKS:
+                    await send_error("audio_too_large", "Audio submission exceeds the configured limit.")
+                    await websocket.close(code=1009)
+                    return
+                chunks.append(chunk)
+                continue
+            raw = message.get("text")
+            if raw is None:
+                continue
+            if len(raw) > 8192:
+                await send_error("invalid_control_message", "Control message is too large.")
+                await websocket.close(code=1009)
+                return
+            try:
+                command = json.loads(raw)
+            except json.JSONDecodeError:
+                await send_error("invalid_control_message", "Control message must be valid JSON.")
+                continue
+            if not isinstance(command, dict) or command.get("type") != "audio.end":
+                await send_error("unknown_control_message", "Expected an audio.end control message.")
+                continue
+            sid = command.get("session_id")
+            content_type = command.get("content_type")
+            if (command.get("protocol_version") != 1 or not isinstance(sid, str) or not re.fullmatch(SESSION_PATTERN, sid)
+                    or not isinstance(content_type, str) or not content_type or len(content_type) > 256):
+                await send_error("invalid_audio_end", "audio.end requires version 1, session_id and content_type.")
+                chunks.clear()
+                total = 0
+                continue
+            audio = b"".join(chunks)
+            chunks.clear()
+            total = 0
+            if not audio:
+                await send_error("empty_audio", "No audio frames were received.", sid)
+                continue
+            try:
+                transcript = await run_in_threadpool(speech_provider.transcribe, audio, content_type)
+            except SpeechToTextNotConfigured as exc:
+                await send_error("speech_to_text_not_configured", str(exc), sid)
+                continue
+            except Exception:
+                await send_error("transcription_failed", "Audio transcription failed.", sid)
+                continue
+            if not transcript.strip():
+                await websocket.send_json({"type": "audio.result", "protocol_version": 1, "session_id": sid,
+                                           "status": "ignored", "transcript": "", "intent": "conversation",
+                                           "confidence": 1.0, "route": "ignore", "response": ""})
+                continue
+            if len(transcript) > 20000:
+                await send_error("transcript_too_large", "Transcript exceeds the limit.", sid)
+                continue
+            event = InputEvent(text=transcript, source=Source.MICROPHONE)
+            _, result = await run_in_threadpool(service.dispatch, event, sid)
+            if result.status in {"provider_error", "model_not_configured"}:
+                await send_error(result.status, result.response, sid)
+                continue
+            # Common v1 schema disallows additional properties. Rich blocks and
+            # extracted questions remain available via the HTTP orchestration API.
+            body = result.model_dump(mode="json", include={"intent", "confidence", "route", "status", "response"})
+            await websocket.send_json({"type": "audio.result", "protocol_version": 1, "session_id": sid,
+                                       "transcript": transcript, **body})
+    except WebSocketDisconnect:
+        return
