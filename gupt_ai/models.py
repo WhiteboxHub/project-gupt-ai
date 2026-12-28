@@ -47,15 +47,42 @@ class AgentResponse(BaseModel):
 
     def markdown(self) -> str:
         parts = []
+        fence = chr(96) * 3
         for block in self.blocks:
             if block.kind == "bullets":
                 parts.append("\n".join("- " + item for item in block.items))
             elif block.kind in ("code", "diagram"):
                 language = "mermaid" if block.kind == "diagram" else (block.language or "")
-                parts.append(f"```{language}\n{block.content}\n```")
+                parts.append(f"{fence}{language}\n{block.content}\n{fence}")
             else:
                 parts.append(block.content)
         return "\n\n".join(parts)
+
+
+class CodingContext(BaseModel):
+    """Text-only coding context; raw screenshots are never persisted."""
+    original_problem: str = Field(default="", max_length=12000)
+    language: str = Field(default="", max_length=40)
+    original_code: str = Field(default="", max_length=30000)
+    latest_code: str = Field(default="", max_length=30000)
+    constraints: list[str] = Field(default_factory=list, max_length=30)
+    proposed_approach: str = Field(default="", max_length=8000)
+    last_updated: str = Field(default="", max_length=100)
+
+
+class ScreenshotAnalysis(BaseModel):
+    """Structured vision output for a single screenshot."""
+    problem_statement: str = Field(default="", max_length=12000)
+    programming_language: str = Field(default="", max_length=40)
+    visible_code: str = Field(default="", max_length=30000)
+    constraints: list[str] = Field(default_factory=list, max_length=30)
+    interviewer_question: str = Field(default="", max_length=4000)
+    proposed_approach: str = Field(default="", max_length=8000)
+    generated_code: str = Field(default="", max_length=30000)
+    explanation: str = Field(default="", max_length=8000)
+    time_complexity: str = Field(default="", max_length=200)
+    space_complexity: str = Field(default="", max_length=200)
+    clarification_needed: str = Field(default="", max_length=2000)
 
 
 class SessionProfile(BaseModel):
@@ -75,6 +102,7 @@ class SessionState(BaseModel):
     profile: SessionProfile = Field(default_factory=SessionProfile)
     summary: str = ""
     recent: list[Turn] = Field(default_factory=list)
+    coding_context: CodingContext | None = None
 
 
 class DispatchResult(BaseModel):

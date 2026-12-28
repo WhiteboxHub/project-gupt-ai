@@ -16,9 +16,18 @@ class ModelProvider(Protocol):
     def complete(self, *, purpose: str, system: str, user: str) -> str: ...
 
 
+class VisionModelProvider(ModelProvider, Protocol):
+    def analyze_image(self, *, purpose: str, system: str, user: str,
+                      image_data_url: str) -> str: ...
+
+
 class UnconfiguredModel:
     def complete(self, *, purpose: str, system: str, user: str) -> str:
         raise ModelNotConfigured("No LLM is configured. Set GUPT_LLM_BASE_URL and GUPT_LLM_MODEL.")
+
+    def analyze_image(self, *, purpose: str, system: str, user: str,
+                      image_data_url: str) -> str:
+        raise ModelNotConfigured("Screenshot analysis requires a configured vision-capable model.")
 
 
 T = TypeVar("T", bound=BaseModel)

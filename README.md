@@ -1,6 +1,6 @@
 # GUPT AI
 
-Platform-independent AI assistance and interview orchestration service for the GUPT desktop applications. This repository owns AI-side application logic; it does **not** own desktop UI, microphone permissions, screen capture, remote input, or the shared remote-desktop wire protocol.
+AI assistance and interview orchestration service for GUPT, with the embedded Windows companion panel in `desktop/`. The Windows native app remains the owner of remote screen capture, remote input, session transport and the authenticated screenshot named-pipe server. The companion owns chat presentation and local microphone capture; this repository owns transcription integration, AI orchestration, vision analysis and session context.
 
 > **Implementation status:** The current service provides FastAPI HTTP endpoints, a version-1 batch-audio WebSocket adapter, LangGraph-based interview routing, specialist answer/conversation agents, bounded session context, and configurable LLM/STT adapters. Live partial transcription, token streaming, multi-tenant identity, arbitrary tool execution, and production-grade distributed memory are not implemented in this version.
 
@@ -15,7 +15,7 @@ GUPT is split into four independently versioned repositories:
 | **`project-gupt-ai`** | LLM orchestration, interview intent/question extraction, agent execution, speech-to-text adapter and session context |
 | `project-gupt-common` | Cross-platform protocol definitions, schemas, codecs and shared signaling/relay |
 
-The AI service accepts normalized text events and encoded audio submissions. Desktop applications are responsible for obtaining user permission, capturing microphone input, choosing devices, and presenting the returned response. Common defines the cross-repository wire contracts; this repository implements the AI service side of the audio contract.
+The AI service accepts normalized text events, encoded audio submissions, and authorized screenshot uploads. The embedded Windows companion captures microphone input (with input-device selection) and presents responses. The Windows native desktop remains the screenshot-capture owner; the companion requests a screenshot through the authenticated local named pipe, uploads it to this service, and displays the analysis. This repository extracts the coding problem, proposes/generates a solution, and retains text-only coding context for follow-up questions. Common defines the cross-repository wire contracts; this repository implements the AI service side of the audio contract.
 
 ## 2. High-level architecture
 
@@ -66,11 +66,12 @@ The API module is the service entry point and exposes:
 | `POST /sessions` | Create a session with resume, job-description and instruction context |
 | `DELETE /sessions/{session_id}` | Delete a session |
 | `POST /orchestrate` | Process a text event and return a rich structured response |
+| `POST /screenshots/analyze` | Analyze a raw PNG/JPEG/WebP screenshot with a vision model and retain extracted coding context |
 | `WS /audio/ws` | Receive a complete audio submission and return a Common v1 audio result |
 
 The HTTP middleware and WebSocket handshake optionally validate `GUPT_SERVICE_TOKEN`. If no token is configured, the current implementation permits requests; this is intended for local development, not an internet-facing deployment.
 
-The audio endpoint preserves the strict version-1 result envelope. Rich response blocks and extracted question details are available through HTTP because the current audio v1 schema does not permit arbitrary additional properties.
+The audio endpoint preserves the strict version-1 result envelope. Rich response blocks and extracted question details are available through HTTP because the current audio v1 schema does not permit arbitrary additional properties. The Windows embedded companion includes push-to-talk batch microphone capture (WAV/16 kHz mono) and uses the existing `/audio/ws` protocol; this is not partial/live transcription.
 
 ### Application service — `gupt_ai/service.py`
 
@@ -130,7 +131,30 @@ The default store is in-memory. SQLite persistence is opt-in and currently does 
 
 Pydantic models define normalized input events, intent decisions, response blocks, agent responses, session profiles, turns, session state and dispatch results. These are internal service models; cross-repository JSON and binary contracts remain owned by Common.
 
-## 4. Repository layout
+## 4. Windows embedded companion and packaging
+
+`desktop/main.py` is the embedded chat panel launched by the native Windows client. It supports typed chat, selectable microphone input devices with push-to-talk capture (up to 120 seconds per submission), and remote screenshot analysis through the local authenticated `\\\\.\\pipe\\GuptScreenshotBridge` bridge. Text, microphone and screenshot analysis use the same session ID so coding context is available for follow-up questions. The panel polls backend health and reconnects after a managed backend restart. Microphone audio is submitted as one WAV payload over the existing batch `/audio/ws` protocol; partial live transcription is not implemented.
+
+The native Windows lifecycle manager starts the AI service with `--backend-only --port 8765`, waits for `/health`, and sends an authenticated `POST /api/system/shutdown` when GUPT exits. The panel is started separately with `--no-embedded-backend` and is embedded by the native launcher. Development discovery checks `project-gupt-ai/.venv312` and the legacy `ai-interview-assistant/.venv` layouts. The Windows launcher also defaults `GUPT_SESSION_DB` to `%LOCALAPPDATA%\\Gupt\\ai_sessions.sqlite3` so a backend restart does not discard the active conversation; SQLite data is not encrypted at rest.
+
+Build the self-contained Windows companion directory from a Windows machine with Python 3.12:
+
+```powershell
+py -3.12 -m venv .venv312
+.\\.venv312\\Scripts\\python.exe -m pip install -r requirements.txt pyinstaller
+.\\.venv312\\Scripts\\python.exe -m PyInstaller --version
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build_windows.ps1
+```
+
+To copy the generated `AIInterviewAssistant` directory beside the built `Gupt.exe`, pass the exact directory containing `Gupt.exe`:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build_windows.ps1 -GuptOutputDir "C:\\path\\to\\Gupt-output"
+```
+
+Configure `GUPT_LLM_BASE_URL`, `GUPT_LLM_MODEL`, `GUPT_LLM_API_KEY` and (for microphone questions) `GUPT_STT_BASE_URL`, `GUPT_STT_MODEL`, `GUPT_STT_API_KEY` in the parent GUPT process environment. `GUPT_SERVICE_TOKEN` is optional for local development and is inherited by both the backend and companion. The shutdown token is generated per backend launch by the native lifecycle manager and is not a user setting.
+
+## 5. Repository layout
 
 ```text
 project-gupt-ai/
@@ -184,6 +208,7 @@ Set environment variables in the process environment or a local, untracked envir
 | `GUPT_LLM_MODEL_ANSWER` | Optional answer model override |
 | `GUPT_LLM_MODEL_CONVERSATION` | Optional conversation model override |
 | `GUPT_LLM_MODEL_SUMMARY` | Optional summary model override |
+| `GUPT_LLM_MODEL_VISION` | Vision-capable model override used for screenshot analysis; the configured model must accept image input |
 | `GUPT_STT_BASE_URL` | Optional transcription API base URL |
 | `GUPT_STT_MODEL` | Transcription model identifier |
 | `GUPT_STT_API_KEY` | Optional transcription credential |
@@ -222,6 +247,14 @@ Content-Type: application/json
 }
 ```
 
+For screenshots, send the image bytes as the raw HTTP request body to `POST /screenshots/analyze` with `Content-Type: image/png`, `image/jpeg`, or `image/webp`. Optional query parameters are `session_id` and `question`. The response returns a session ID, extracted problem/solution, and `/orchestrate` as the follow-up endpoint. Pass the returned session ID with each subsequent `/orchestrate` request or `audio.end` message so follow-up questions use the same coding context. The endpoint accepts images up to 16 MiB and stores extracted text/code only; it does not persist the raw screenshot.
+
+Example:
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/screenshots/analyze?question=Solve%20the%20visible%20problem" -H "Content-Type: image/png" --data-binary "@screen.png"
+```
+
 For audio, connect to `/audio/ws`, send ordered binary frames, then send a JSON text frame with `type: audio.end`, `protocol_version: 1`, `session_id`, and `content_type`. The exact shared envelope and schema are documented in `project-gupt-common/protocol/audio-streaming.md`.
 
 ## 6. Tests
@@ -241,7 +274,7 @@ Tests use deterministic fakes and mocked HTTP transports; the normal test suite 
 - SQLite is not encrypted at rest; protect the file with operating-system permissions and delete it when no longer required.
 - Audio v1 buffers complete submissions, with an 8 MiB and 4096-frame limit in the current API. It is not a partial-transcript or duplex audio protocol.
 - Memory budgets are approximate character budgets, not exact tokenizer accounting; summarization is synchronous.
-- The service does not execute arbitrary tools or generated code. A bounded tool loop and deeper desktop integration are future work.
+- The service does not execute arbitrary tools or generated code. Screenshot analysis requires a vision-capable OpenAI-compatible chat-completions model; set `GUPT_LLM_MODEL_VISION` when the default model is text-only. The endpoint validates content type, file signature and a 16 MiB request limit, but image decoding/dimension validation and desktop capture/preview wiring remain desktop/integration work. A bounded tool loop and deeper desktop integration are future work.
 
 ## 8. Integration contract and roadmap
 

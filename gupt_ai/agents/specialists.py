@@ -20,6 +20,7 @@ def context(event: InputEvent, intent: IntentDecision, session: SessionState) ->
         "text": event.text, "questions": intent.questions, "intent": intent.intent.value,
         "profile": session.profile.model_dump(), "summary": session.summary,
         "recent": [turn.model_dump(mode="json") for turn in session.recent],
+        "coding_context": session.coding_context.model_dump() if session.coding_context else None,
     }
 
 
@@ -31,18 +32,27 @@ class AnswerAgent:
         payload = context(event, intent, session)
         payload["style"] = {"max_bullets": self.style.max_bullets, "max_chars_per_bullet": self.style.max_chars_per_bullet}
         response = structured(self.model, purpose="answer", system=load_prompt("answer"), payload=payload, schema=AgentResponse)
-        # Enforce the concise presentation contract independently of the model.
+
         bullets = []
+        structured_blocks = []
         for block in response.blocks:
             if block.kind == "bullets":
                 bullets.extend(block.items)
             elif block.kind == "text":
                 bullets.extend(line.strip(" -•") for line in block.content.splitlines() if line.strip())
+            else:
+                structured_blocks.append(block)
+
         bullets = [item.strip() for item in bullets if item.strip()]
-        if not bullets:
-            raise ModelResponseError("Answer agent did not return any bullets")
-        shortened = [item if len(item) <= self.style.max_chars_per_bullet else item[:self.style.max_chars_per_bullet-1].rstrip() + "…" for item in bullets[:self.style.max_bullets]]
-        return AgentResponse(blocks=[ResponseBlock(kind="bullets", items=shortened)])
+        shortened = [
+            item if len(item) <= self.style.max_chars_per_bullet
+            else item[:self.style.max_chars_per_bullet - 1].rstrip() + "…"
+            for item in bullets[:self.style.max_bullets]
+        ]
+        blocks = ([ResponseBlock(kind="bullets", items=shortened)] if shortened else []) + structured_blocks
+        if not blocks:
+            raise ModelResponseError("Answer agent returned no usable answer content")
+        return AgentResponse(blocks=blocks[:12])
 
 
 class ConversationAgent:

@@ -12,8 +12,11 @@ class QuestionExtractor:
     def classify(self, event: InputEvent, session: SessionState) -> IntentDecision:
         if event.source == Source.MICROPHONE and not event.final:
             return IntentDecision(intent=IntentType.CONVERSATION, confidence=1, reason="Partial transcript")
-        payload = {"source": event.source.value, "text": event.text, "summary": session.summary,
-                   "recent": [t.model_dump(mode="json") for t in session.recent[-3:]]}
+        payload = {
+            "source": event.source.value, "text": event.text, "summary": session.summary,
+            "recent": [t.model_dump(mode="json") for t in session.recent[-3:]],
+            "coding_context": session.coding_context.model_dump() if session.coding_context else None,
+        }
         try:
             return structured(self.model, purpose="intent", system=load_prompt("intent"), payload=payload, schema=IntentDecision)
         except ModelNotConfigured:
@@ -30,7 +33,7 @@ class QuestionExtractor:
         kind = IntentType.UNKNOWN
         if re.search(r"\b(system design|design a|design an|architect a)\b", lower):
             kind = IntentType.SYSTEM_DESIGN
-        elif re.search(r"\b(write|implement|code|debug|fix)\b.*\b(code|program|function|algorithm|python|java|javascript|linked list)\b", lower):
+        elif re.search(r"\b(write|implement|code|debug|fix|optimize|modify)\b.*\b(code|program|function|algorithm|python|java|javascript|linked list|solution)\b", lower):
             kind = IntentType.CODING
         elif re.search(r"\b(your resume|your experience|your previous project|tell me about yourself)\b", lower):
             kind = IntentType.RESUME

@@ -3,10 +3,12 @@ import hmac
 import json
 import os
 import re
-from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+import secrets
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import Field
 from starlette.concurrency import run_in_threadpool
+from gupt_ai.llm.base import ModelNotConfigured, ModelResponseError
 from gupt_ai.models import InputEvent, SessionProfile, Source
 from gupt_ai.service import service_from_env
 from gupt_ai.speech.base import SpeechToTextNotConfigured, SpeechToTextProvider
@@ -17,6 +19,7 @@ speech_provider: SpeechToTextProvider = speech_provider_from_env()
 app = FastAPI(title="Gupt AI", version="0.2.0")
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
 MAX_AUDIO_CHUNKS = 4096
+MAX_SCREENSHOT_BYTES = 16 * 1024 * 1024
 SESSION_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
 SERVICE_TOKEN = os.getenv("GUPT_SERVICE_TOKEN", "")
 
@@ -29,7 +32,9 @@ def authorized(header: str | None) -> bool:
 
 @app.middleware("http")
 async def guard_requests(request: Request, call_next):
-    if not authorized(request.headers.get("authorization")):
+    # The local lifecycle shutdown endpoint uses its own per-process secret,
+    # supplied by the Windows parent process, rather than the service bearer token.
+    if request.url.path != "/api/system/shutdown" and not authorized(request.headers.get("authorization")):
         return JSONResponse(status_code=401, content={"detail": "Unauthorized"})
     return await call_next(request)
 
@@ -40,7 +45,22 @@ class OrchestrationRequest(InputEvent):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "gupt-ai", "registered_agents": ["answer", "conversation", "summary"]}
+    return {"status": "ok", "service": "gupt-ai",
+            "registered_agents": ["answer", "conversation", "summary", "screenshot_vision"]}
+
+
+@app.post("/api/system/shutdown")
+def shutdown_backend(request: Request):
+    """Request graceful shutdown from the local Windows lifecycle manager."""
+    expected = os.getenv("GUPT_BACKEND_SHUTDOWN_TOKEN", "")
+    supplied = request.headers.get("x-gupt-shutdown-token", "")
+    if not expected or not secrets.compare_digest(supplied, expected):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    server = getattr(app.state, "uvicorn_server", None)
+    if server is None:
+        raise HTTPException(status_code=503, detail="Server lifecycle control is unavailable")
+    server.should_exit = True
+    return {"status": "shutting_down"}
 
 
 @app.post("/sessions", status_code=201)
@@ -59,6 +79,53 @@ def orchestrate(request: OrchestrationRequest):
     event = InputEvent(text=request.text, source=request.source, final=request.final)
     session_id, result = service.dispatch(event, request.session_id)
     return {"transcript": event.text, "session_id": session_id, **result.model_dump(mode="json")}
+
+
+def _image_signature_matches(data: bytes, media_type: str) -> bool:
+    if media_type == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if media_type == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if media_type == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    return False
+
+
+@app.post("/screenshots/analyze")
+async def analyze_screenshot(request: Request, session_id: str | None = None,
+                             question: str = ""):
+    if session_id is not None and not re.fullmatch(SESSION_PATTERN, session_id):
+        raise HTTPException(status_code=400, detail="Invalid session ID")
+    if len(question) > 4000:
+        raise HTTPException(status_code=422, detail="Question is too long")
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Use image/png, image/jpeg or image/webp.")
+    chunks = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_SCREENSHOT_BYTES:
+            raise HTTPException(status_code=413, detail="Screenshot exceeds the 16 MiB limit.")
+        chunks.append(chunk)
+    image = b"".join(chunks)
+    if not image or not _image_signature_matches(image, media_type):
+        raise HTTPException(status_code=415, detail="Image bytes do not match the declared image type.")
+    try:
+        sid, analysis, response = await run_in_threadpool(
+            service.analyze_screenshot, image, media_type, question, session_id
+        )
+    except ModelNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ModelResponseError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "session_id": sid,
+        "status": "completed",
+        "analysis": analysis.model_dump(mode="json"),
+        "response": response,
+        "follow_up_endpoint": "/orchestrate",
+    }
 
 
 @app.websocket("/audio/ws")
@@ -138,8 +205,6 @@ async def audio_websocket(websocket: WebSocket):
             if result.status in {"provider_error", "model_not_configured"}:
                 await send_error(result.status, result.response, sid)
                 continue
-            # Common v1 schema disallows additional properties. Rich blocks and
-            # extracted questions remain available via the HTTP orchestration API.
             body = result.model_dump(mode="json", include={"intent", "confidence", "route", "status", "response"})
             await websocket.send_json({"type": "audio.result", "protocol_version": 1, "session_id": sid,
                                        "transcript": transcript, **body})

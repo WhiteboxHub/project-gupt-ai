@@ -2,12 +2,12 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from gupt_ai.agents.specialists import AnswerStyle
+from gupt_ai.agents.specialists import AnswerAgent, AnswerStyle
 from gupt_ai.llm.base import UnconfiguredModel
 from gupt_ai.llm.provider import OpenAICompatibleProvider
 from gupt_ai.memory.context import ContextPolicy
 from gupt_ai.memory.store import SQLiteStore
-from gupt_ai.models import InputEvent, Source, SessionProfile
+from gupt_ai.models import InputEvent, IntentDecision, IntentType, SessionProfile, SessionState, Source
 from gupt_ai.service import InterviewService
 
 
@@ -20,10 +20,29 @@ class FakeModel:
         self.calls.append((purpose, data))
         if purpose == "intent":
             text = data["text"]
-            if text == "okay":
-                return json.dumps({"intent": "conversation", "questions": [], "confidence": .98})
-            intent = "follow_up" if "disadvantages" in text else "question"
-            return json.dumps({"intent": intent, "questions": [text], "confidence": .99})
+            lower = text.lower()
+            if lower.strip(" .!?") == "okay":
+                intent = "conversation"
+                questions = []
+            elif "disadvantages" in lower or "explain more" in lower:
+                intent = "follow_up"
+                questions = [text]
+            elif "resume" in lower or "your experience" in lower:
+                intent = "resume_question"
+                questions = [text]
+            elif "system design" in lower or "design a" in lower:
+                intent = "system_design"
+                questions = [text]
+            elif "write code" in lower and "diagram" in lower:
+                intent = "instruction"
+                questions = [text]
+            elif "implement" in lower or "write code" in lower or "binary search" in lower:
+                intent = "coding"
+                questions = [text]
+            else:
+                intent = "question"
+                questions = [text]
+            return json.dumps({"intent": intent, "questions": questions, "confidence": .99})
         if purpose == "answer":
             return json.dumps({"blocks": [{"kind": "bullets", "items": ["First point", "Second point", "Third point"]}]})
         if purpose == "conversation":
@@ -58,12 +77,57 @@ def test_answers_are_bullets_and_followup_has_memory_and_resume():
     assert data["profile"]["resume"] == "Built a search system"
 
 
-def test_chat_has_code_and_diagram_blocks():
+def test_typed_interview_question_uses_answer_agent():
+    model = FakeModel()
+    service = InterviewService(model)
+    _, result = service.dispatch(InputEvent(text="What is dependency injection?", source=Source.CHAT))
+    assert result.route == "answer" and result.status == "completed"
+    assert any(purpose == "answer" for purpose, _ in model.calls)
+    assert not any(purpose == "conversation" for purpose, _ in model.calls)
+
+
+@pytest.mark.parametrize("question,intent", [
+    ("Implement a Python function for binary search", IntentType.CODING),
+    ("Design a distributed job queue system", IntentType.SYSTEM_DESIGN),
+    ("What is dependency injection?", IntentType.QUESTION),
+    ("What are its disadvantages?", IntentType.FOLLOW_UP),
+    ("Tell me about your resume", IntentType.RESUME),
+])
+def test_typed_actionable_intents_use_answer_agent(question, intent):
+    model = FakeModel()
+    service = InterviewService(model)
+    _, result = service.dispatch(InputEvent(text=question, source=Source.CHAT))
+    assert result.status == "completed"
+    assert result.route == "answer"
+    assert result.intent == intent
+    assert any(purpose == "answer" for purpose, _ in model.calls)
+
+
+def test_general_typed_chat_keeps_conversation_agent():
     service = InterviewService(FakeModel())
     _, result = service.dispatch(InputEvent(text="Write code and draw a diagram"))
     assert result.route == "conversation" and result.status == "completed"
     assert "```python" in result.response and "```mermaid" in result.response
     assert [block.kind for block in result.blocks] == ["code", "diagram"]
+
+
+def test_answer_agent_preserves_structured_code_blocks():
+    class StructuredAnswer:
+        def complete(self, *, purpose, system, user):
+            assert purpose == "answer"
+            return json.dumps({"blocks": [
+                {"kind": "bullets", "items": ["Explain the approach"]},
+                {"kind": "code", "language": "python", "content": "print('hello')"},
+            ]})
+
+    agent = AnswerAgent(StructuredAnswer())
+    result = agent.run(
+        InputEvent(text="Implement a Python example", source=Source.MICROPHONE),
+        IntentDecision(intent=IntentType.CODING, questions=["Implement a Python example"], confidence=.9),
+        SessionState(),
+    )
+    assert [block.kind for block in result.blocks] == ["bullets", "code"]
+    assert "print('hello')" in result.markdown()
 
 
 def test_memory_window_and_summary_are_bounded_and_sessions_isolated():
@@ -134,8 +198,8 @@ def test_http_and_audio_share_session(monkeypatch):
     assert result["status"] == "completed" and result["route"] == "answer"
     assert set(result) == {"type", "protocol_version", "session_id", "transcript", "intent", "confidence", "route", "status", "response"}
     chat = client.post("/orchestrate", json={"text": "Explain more", "session_id": sid}).json()
-    assert chat["status"] == "completed" and chat["route"] == "conversation"
-    payload = [d for p, d in model.calls if p == "conversation"][-1]
+    assert chat["status"] == "completed" and chat["route"] == "answer"
+    payload = [d for p, d in model.calls if p == "answer"][-1]
     assert payload["recent"][0]["text"] == "What is a hash map?"
     assert payload["profile"]["resume"] == "Resume context"
 
