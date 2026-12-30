@@ -125,9 +125,9 @@ class InterviewService:
             self.store.delete(session_id)
 
 
-def service_from_env() -> InterviewService:
+def service_from_env(model: ModelProvider | None = None) -> InterviewService:
     sqlite_path = os.getenv("GUPT_SESSION_DB")
     store = SQLiteStore(sqlite_path) if sqlite_path else MemoryStore()
     style = AnswerStyle(max_bullets=int(os.getenv("GUPT_ANSWER_MAX_BULLETS", "5")),
                         max_chars_per_bullet=int(os.getenv("GUPT_ANSWER_MAX_BULLET_CHARS", "220")))
-    return InterviewService(provider_from_env(), store, style)
+    return InterviewService(model if model is not None else provider_from_env(), store, style)

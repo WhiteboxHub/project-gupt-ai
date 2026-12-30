@@ -6,15 +6,18 @@ import re
 import secrets
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import JSONResponse
-from pydantic import Field
+from pydantic import BaseModel, Field
+from typing import Literal
 from starlette.concurrency import run_in_threadpool
 from gupt_ai.llm.base import ModelNotConfigured, ModelResponseError
+from gupt_ai.llm.provider import DynamicModelProvider, provider_from_config, provider_from_env
 from gupt_ai.models import InputEvent, SessionProfile, Source
 from gupt_ai.service import service_from_env
 from gupt_ai.speech.base import SpeechToTextNotConfigured, SpeechToTextProvider
-from gupt_ai.speech.provider import speech_provider_from_env
+from gupt_ai.speech.provider import speech_provider_from_config, speech_provider_from_env
 
-service = service_from_env()
+model_provider = DynamicModelProvider(provider_from_env())
+service = service_from_env(model_provider)
 speech_provider: SpeechToTextProvider = speech_provider_from_env()
 app = FastAPI(title="Gupt AI", version="0.2.0")
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
@@ -41,6 +44,33 @@ async def guard_requests(request: Request, call_next):
 
 class OrchestrationRequest(InputEvent):
     session_id: str | None = Field(default=None, pattern=SESSION_PATTERN)
+
+
+class ProviderConfigRequest(BaseModel):
+    provider: Literal["openai", "gemini"]
+    model: str = Field(min_length=1, max_length=120)
+    api_key: str = Field(min_length=1, max_length=4096)
+    stt_api_key: str = Field(default="", max_length=4096)
+
+
+@app.post("/config/provider")
+def configure_provider(config: ProviderConfigRequest):
+    """Update the in-memory LLM/STT provider used by the existing LangGraph agents."""
+    global speech_provider
+    try:
+        configured_model = provider_from_config(config.provider, config.model, config.api_key)
+        configured_speech = speech_provider_from_config(config.stt_api_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    model_provider.configure(configured_model)
+    speech_provider = configured_speech
+    return {
+        "status": "configured",
+        "provider": config.provider,
+        "model": config.model,
+        "speech_to_text": "configured" if config.stt_api_key else "not_configured",
+    }
 
 
 @app.get("/health")
