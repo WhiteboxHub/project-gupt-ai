@@ -1,6 +1,6 @@
 # GUPT AI
 
-AI assistance and interview orchestration service for GUPT, with the embedded Windows companion panel in `desktop/`. The Windows native app remains the owner of remote screen capture, remote input, session transport and the authenticated screenshot named-pipe server. The companion owns chat presentation and local microphone capture; this repository owns transcription integration, AI orchestration, vision analysis and session context.
+AI assistance and interview orchestration service for GUPT. The Windows native application owns its existing Win32 UI, remote screen capture, remote input, session transport and authenticated screenshot named-pipe server. It starts this repository's FastAPI service locally and sends native-panel chat, screenshot and microphone requests to the service. `desktop/` retains an optional standalone/embedded companion UI for development; it is not the default Windows panel. This repository owns transcription integration, AI orchestration, vision analysis, provider adapters and session context.
 
 > **Implementation status:** The current service provides FastAPI HTTP endpoints, a version-1 batch-audio WebSocket adapter, LangGraph-based interview routing, specialist answer/conversation agents, bounded session context, and configurable LLM/STT adapters. Live partial transcription, token streaming, multi-tenant identity, arbitrary tool execution, and production-grade distributed memory are not implemented in this version.
 
@@ -15,7 +15,7 @@ GUPT is split into four independently versioned repositories:
 | **`project-gupt-ai`** | LLM orchestration, interview intent/question extraction, agent execution, speech-to-text adapter and session context |
 | `project-gupt-common` | Cross-platform protocol definitions, schemas, codecs and shared signaling/relay |
 
-The AI service accepts normalized text events, encoded audio submissions, and authorized screenshot uploads. The embedded Windows companion captures microphone input (with input-device selection) and presents responses. The Windows native desktop remains the screenshot-capture owner; the companion requests a screenshot through the authenticated local named pipe, uploads it to this service, and displays the analysis. This repository extracts the coding problem, proposes/generates a solution, and retains text-only coding context for follow-up questions. Common defines the cross-repository wire contracts; this repository implements the AI service side of the audio contract.
+The AI service accepts normalized text events, encoded audio submissions and authorized screenshot uploads. The Windows native panel captures microphone audio and the Windows desktop supplies screenshots through its local capture/IPC implementation. Both payloads are sent to this service, which runs speech-to-text or vision analysis and routes the resulting text through the AI workflow as appropriate. This repository extracts coding problems, proposes/generates solutions and retains text-only coding context for follow-up questions. Common defines cross-repository wire contracts; this repository implements the AI service side of the audio and orchestration contracts.
 
 ## 2. High-level architecture
 
@@ -63,15 +63,16 @@ The API module is the service entry point and exposes:
 | Endpoint | Purpose |
 |---|---|
 | `GET /health` | Health and registered-agent information |
+| `POST /config/provider` | Configure the in-memory LLM and STT providers for the running local service |
 | `POST /sessions` | Create a session with resume, job-description and instruction context |
 | `DELETE /sessions/{session_id}` | Delete a session |
 | `POST /orchestrate` | Process a text event and return a rich structured response |
 | `POST /screenshots/analyze` | Analyze a raw PNG/JPEG/WebP screenshot with a vision model and retain extracted coding context |
 | `WS /audio/ws` | Receive a complete audio submission and return a Common v1 audio result |
 
-The HTTP middleware and WebSocket handshake optionally validate `GUPT_SERVICE_TOKEN`. If no token is configured, the current implementation permits requests; this is intended for local development, not an internet-facing deployment.
+The HTTP middleware and WebSocket handshake validate `GUPT_SERVICE_TOKEN` when configured. The Windows native launcher generates a random per-process token, passes it to the managed backend and uses it for loopback HTTP/WebSocket requests. An unset token permits unauthenticated local development only; it is not suitable for an internet-facing deployment. `POST /config/provider` accepts an allow-listed `openai` or `gemini` provider, model ID and credentials, updates the shared provider holder in memory, and never returns the submitted keys.
 
-The audio endpoint preserves the strict version-1 result envelope. Rich response blocks and extracted question details are available through HTTP because the current audio v1 schema does not permit arbitrary additional properties. The Windows embedded companion includes push-to-talk batch microphone capture (WAV/16 kHz mono) and uses the existing `/audio/ws` protocol; this is not partial/live transcription.
+The audio endpoint preserves the strict Common version-1 result envelope. Windows sends a complete WAV recording (16 kHz, mono, 16-bit PCM) as binary WebSocket data followed by `audio.end`. The service transcribes it, creates an `InputEvent` with `source=microphone`, and calls the same `InterviewService.dispatch()` LangGraph path used by `/orchestrate`; it does not make a second HTTP request to `/orchestrate`. The result returns both transcript and answer. This is batch transcription, not partial/live transcription.
 
 ### Application service — `gupt_ai/service.py`
 
@@ -109,7 +110,7 @@ Prompts are maintained separately under `gupt_ai/prompts/`, allowing prompt chan
 
 ### Model-provider abstraction — `gupt_ai/llm/`
 
-Agents depend on the provider interface in `llm/base.py`, not directly on a vendor SDK. `llm/provider.py` supplies an HTTPX-based OpenAI Chat Completions-compatible adapter configured through environment variables. This allows compatible hosted endpoints and local model servers to be used without changing agent orchestration.
+Agents depend on the provider interface in llm/base.py, not directly on a vendor SDK. llm/provider.py supplies an HTTPX-based OpenAI Chat Completions-compatible adapter. The FastAPI service wraps it in a thread-safe dynamic provider holder so the authenticated local POST /config/provider endpoint can update the active OpenAI/Gemini-compatible provider at runtime without rebuilding the LangGraph graph. Environment-variable configuration remains available for standalone/development mode.
 
 If no model is configured, the service returns an explicit `model_not_configured` status rather than inventing a model answer. Provider failures are surfaced as controlled service statuses.
 
@@ -131,28 +132,38 @@ The default store is in-memory. SQLite persistence is opt-in and currently does 
 
 Pydantic models define normalized input events, intent decisions, response blocks, agent responses, session profiles, turns, session state and dispatch results. These are internal service models; cross-repository JSON and binary contracts remain owned by Common.
 
-## 4. Windows embedded companion and packaging
+## 4. Windows native UI integration and packaging
 
-`desktop/main.py` is the embedded chat panel launched by the native Windows client. It supports typed chat, selectable microphone input devices with push-to-talk capture (up to 120 seconds per submission), and remote screenshot analysis through the local authenticated `\\\\.\\pipe\\GuptScreenshotBridge` bridge. Text, microphone and screenshot analysis use the same session ID so coding context is available for follow-up questions. The panel polls backend health and reconnects after a managed backend restart. Microphone audio is submitted as one WAV payload over the existing batch `/audio/ws` protocol; partial live transcription is not implemented.
+The default Windows experience keeps the native AI assistant panel in the Windows application (narasimha_dev baseline). The separate Tkinter UI in desktop/main.py is retained for development/alternate use and is not launched by default.
 
-The native Windows lifecycle manager starts the AI service with `--backend-only --port 8765`, waits for `/health`, and sends an authenticated `POST /api/system/shutdown` when GUPT exits. The panel is started separately with `--no-embedded-backend` and is embedded by the native launcher. Development discovery checks `project-gupt-ai/.venv312` and the legacy `ai-interview-assistant/.venv` layouts. The Windows launcher also defaults `GUPT_SESSION_DB` to `%LOCALAPPDATA%\\Gupt\\ai_sessions.sqlite3` so a backend restart does not discard the active conversation; SQLite data is not encrypted at rest.
+The native Windows lifecycle manager starts this service with --backend-only --port 8765, waits for authenticated /health, and sends an authenticated POST /api/system/shutdown when GUPT exits. The packaged AIInterviewAssistant.exe directory is placed beside Gupt.exe; it is the background AI runtime, not the default panel UI.
 
-Build the self-contained Windows companion directory from a Windows machine with Python 3.12:
+The native panel uses these service paths:
+- Typed questions: POST /orchestrate.
+- Provider/model and credentials: authenticated POST /config/provider.
+- Remote screenshot analysis: POST /screenshots/analyze.
+- Completed microphone recordings: WS /audio/ws.
+- AI conversation lifecycle: POST /sessions and DELETE /sessions/{session_id}.
 
-```powershell
-py -3.12 -m venv .venv312
-.\\.venv312\\Scripts\\python.exe -m pip install -r requirements.txt pyinstaller
-.\\.venv312\\Scripts\\python.exe -m PyInstaller --version
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build_windows.ps1
-```
+The native Windows app keeps its AI session ID separate from the 8-character remote-desktop session code. Typed chat, screenshot analysis and microphone questions use the same AI session. Microphone audio is sent as one WAV payload (16 kHz, mono, 16-bit PCM); the service transcribes it and passes the transcript through the same LangGraph dispatch workflow used for typed chat.
 
-To copy the generated `AIInterviewAssistant` directory beside the built `Gupt.exe`, pass the exact directory containing `Gupt.exe`:
+The Windows app stores provider credentials with Windows DPAPI and passes them to the authenticated local configuration endpoint. The service keeps the active provider in memory; changing the provider/model does not require restarting the backend. OpenAI and Gemini are selected using the native UI's provider/model selectors.
 
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/build_windows.ps1 -GuptOutputDir "C:\\path\\to\\Gupt-output"
-```
+Build the self-contained Windows backend directory from a Windows machine with Python 3.12:
 
-Configure `GUPT_LLM_BASE_URL`, `GUPT_LLM_MODEL`, `GUPT_LLM_API_KEY` and (for microphone questions) `GUPT_STT_BASE_URL`, `GUPT_STT_MODEL`, `GUPT_STT_API_KEY` in the parent GUPT process environment. `GUPT_SERVICE_TOKEN` is optional for local development and is inherited by both the backend and companion. The shutdown token is generated per backend launch by the native lifecycle manager and is not a user setting.
+    py -3.12 -m venv .venv312
+    .\.venv312\Scripts\python.exe -m pip install -r requirements.txt pyinstaller
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows.ps1
+
+To copy the generated AIInterviewAssistant directory beside the built Gupt.exe, pass the exact directory containing Gupt.exe:
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows.ps1 -GuptOutputDir "C:\path\to\Gupt-output"
+
+For standalone/development mode, configure GUPT_LLM_BASE_URL, GUPT_LLM_MODEL, GUPT_LLM_API_KEY and (for microphone questions) GUPT_STT_BASE_URL, GUPT_STT_MODEL, GUPT_STT_API_KEY. These environment variables are fallback configuration; the native Windows integration configures OpenAI/Gemini and speech credentials at runtime through /config/provider.
+
+GUPT_SERVICE_TOKEN is generated per Windows backend launch and inherited by the managed child. When set, normal HTTP and WebSocket requests, including /health, require Authorization: Bearer GUPT_SERVICE_TOKEN. The lifecycle manager sends this header when checking health. The shutdown token is separately generated per backend launch and is not a user setting.
+
+Session memory is in-process by default and is retained while the backend process remains running. GUPT_SESSION_DB opts into SQLite persistence across backend restarts; the SQLite database is not encrypted at rest. The native Windows integration currently does not enable this option by default.
 
 ## 5. Repository layout
 

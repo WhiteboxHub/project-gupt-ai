@@ -112,3 +112,66 @@ def test_audio_transcript_size_limit_returns_error(client, monkeypatch):
         ws.send_bytes(b"audio")
         ws.send_json({"type": "audio.end", "protocol_version": 1, "session_id": "session-123", "content_type": "audio/webm"})
         assert ws.receive_json()["code"] == "transcript_too_large"
+
+
+def test_runtime_provider_configuration_updates_llm_and_speech(monkeypatch, client):
+    configured = {}
+
+    class DynamicProvider:
+        def configure(self, model):
+            configured["model"] = model
+
+    speech_marker = object()
+    monkeypatch.setattr(api, "model_provider", DynamicProvider())
+    monkeypatch.setattr(
+        api, "provider_from_config",
+        lambda provider, model, api_key: {"provider": provider, "model": model, "key": api_key},
+    )
+    monkeypatch.setattr(api, "speech_provider_from_config", lambda key: (configured.update(stt_key=key) or speech_marker))
+
+    response = client.post("/config/provider", json={
+        "provider": "gemini",
+        "model": "gemini-2.5-flash",
+        "api_key": "test-gemini-key",
+        "stt_api_key": "test-openai-key",
+    })
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "configured",
+        "provider": "gemini",
+        "model": "gemini-2.5-flash",
+        "speech_to_text": "configured",
+    }
+    assert configured["model"] == {
+        "provider": "gemini",
+        "model": "gemini-2.5-flash",
+        "key": "test-gemini-key",
+    }
+    assert configured["stt_key"] == "test-openai-key"
+    assert api.speech_provider is speech_marker
+
+
+def test_runtime_provider_configuration_requires_auth_when_token_enabled(monkeypatch, client):
+    monkeypatch.setattr(api, "SERVICE_TOKEN", "private-local-token")
+    payload = {"provider": "openai", "model": "gpt-4o", "api_key": "test-key"}
+    assert client.post("/config/provider", json=payload).status_code == 401
+    response = client.post(
+        "/config/provider",
+        json=payload,
+        headers={"Authorization": "Bearer private-local-token"},
+    )
+    assert response.status_code == 200
+
+
+def test_provider_factory_uses_allow_listed_openai_compatible_endpoints():
+    from gupt_ai.llm.provider import OpenAICompatibleProvider, provider_from_config
+
+    openai = provider_from_config("openai", "gpt-4o", "openai-test-key")
+    gemini = provider_from_config("gemini", "gemini-2.5-flash", "gemini-test-key")
+    assert isinstance(openai, OpenAICompatibleProvider)
+    assert openai.url == "https://api.openai.com/v1/chat/completions"
+    assert isinstance(gemini, OpenAICompatibleProvider)
+    assert gemini.url == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    with pytest.raises(ValueError):
+        provider_from_config("custom", "model", "key")
